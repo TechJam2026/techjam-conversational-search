@@ -103,6 +103,58 @@ Efficiency = clip((11 - MTTC) / 10, 0, 1)
 
 Only exact `parent_asin` equality produces a hit. Core metrics are also reported by scenario.
 
+## Learned Re-Ranking Layer
+
+`starter/reranker/` + `training/` add a learned re-ranking stage that
+re-scores the top 60 of the BM25+dense RRF-fused list over 14 features:
+semantic similarity, lexical overlap, category-tree structure, and the
+first-stage BM25/dense/RRF rank scores. It is trained on self-supervised
+labels built from the catalog itself -- no manual labeling and no paid API
+calls.
+
+**Enabled by default, worth +0.0811 TechnicalScore** on the public set,
+measured with the unmodified `evaluator/local_evaluator.py`:
+
+| Configuration | HitRate@10 | MRR | MTTC | TechnicalScore |
+|---|---|---|---|---|
+| simplex | **0.970** | 0.640 | 2.65 | **0.8440** |
+| **gbdt (default)** | 0.960 | **0.649** | 2.65 | 0.8418 |
+| mlp | 0.965 | 0.627 | **2.63** | 0.8380 |
+| no re-ranking | 0.940 | 0.444 | 3.12 | 0.7607 |
+
+Every trained model beats the plain RRF ordering on every component metric,
+with the biggest gain in MRR (+46% relative) -- the target lands much closer
+to rank 1 when found. The shipped model is GBDT trained on the 3,000-query
+set (`starter/reranker/artifacts_3k/`); simplex scores 0.0022 higher but
+converges to a degenerate single-feature solution (`lexical_score` = 1.0, all
+others 0.0), so GBDT is preferred for robustness on the private sessions. Any
+model is selectable with `RERANK_MODEL=<name>`, and
+`RERANK_ARTIFACTS_DIR=starter/reranker/artifacts` selects the older
+751-query models. See `docs/reranker_eval_results.md` for the full comparison
+and caveats.
+
+Seven model types are implemented (fixed baseline, Simplex-constrained
+linear, RankSVM, Coordinate Ascent, MLP, REINFORCE, GBDT, plus a GBDT+MLP
+ensemble). An earlier training formulation scored *below* plain RRF for all
+seven -- the root-cause analysis (label leakage, and a training task that was
+nearly the opposite of the real one) is documented in
+`docs/reranker_eval_results.md`, along with caveats on the small margins
+between the top models. See `notebooks/training_pipeline.ipynb` and
+`notebooks/model_comparison.ipynb` to reproduce training and inspect
+performance.
+
+Reproduce: `python -m training.label_generation` then
+`python -m training.train_all`. Select a model with `RERANK_MODEL=<name>`;
+disable entirely with `RERANK_ENABLED=0`.
+
+Runtime cost/dependency disclosure: training and label generation run
+entirely offline -- no external API calls, no added inference-time token cost
+-- using only local compute (`lightgbm`, `scikit-learn`, `scipy`, `torch` are
+training-time only; see `requirements-dev.txt`). At serving time the
+re-ranker adds numpy operations plus one `lightgbm` inference call per turn,
+and degrades gracefully to the plain RRF order if any dependency, the trained
+artifact, or the flag is missing.
+
 ## Model Choice and Cost
 
 Teams may use any legally accessible LLM API or local model. Teams manage their own credentials and must never commit API keys. Model choice, estimated cost, token usage, and latency must be disclosed. Token usage is a feasibility metric, not part of the core technical score. The organizer does not provide or reimburse model API credits; teams are responsible for any costs incurred through optional external services.
@@ -117,6 +169,10 @@ docs/agent_api_contract.json      machine-readable Agent contract
 docs/evaluation_config.json       scoring configuration
 docs/baseline_results.json        reproducible weak-starter reference score
 starter/agent.py                  editable weak starter
+starter/reranker/                 optional learned re-ranking layer (disabled by default)
+training/                         re-ranker training scripts (dev-only, not needed to run agent.py)
+notebooks/                        training + model-comparison notebooks (dev-only)
+docs/reranker_eval_results.md     re-ranker evaluation results and why it's disabled by default
 evaluator/local_evaluator.py      public-set simulator and scorer
 ```
 
